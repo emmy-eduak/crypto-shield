@@ -214,3 +214,107 @@
     )
   )
 )
+
+;; Privacy Pool Participation with Enhanced Verification
+(define-public (join-mixer-pool
+    (pool-id uint)
+    (amount uint)
+  )
+  (begin
+    (asserts! (var-get is-contract-initialized) ERR-CONTRACT-NOT-INITIALIZED)
+    (asserts! (not (var-get is-contract-paused)) ERR-NOT-AUTHORIZED)
+    (asserts! (>= amount MIN-POOL-AMOUNT) ERR-INVALID-AMOUNT)
+
+    (let (
+        (pool (unwrap! (map-get? mixer-pools pool-id) ERR-INVALID-POOL))
+        (user-balance (default-to u0 (map-get? user-balances tx-sender)))
+      )
+      (asserts! (get is-active pool) ERR-INVALID-POOL)
+      (asserts! (< (get participant-count pool) MAX-POOL-PARTICIPANTS)
+        ERR-POOL-FULL
+      )
+      (asserts! (>= user-balance amount) ERR-INSUFFICIENT-BALANCE)
+      (asserts!
+        (is-none (map-get? pool-participant-status {
+          pool-id: pool-id,
+          user: tx-sender,
+        }))
+        ERR-DUPLICATE-PARTICIPANT
+      )
+
+      (map-set mixer-pools pool-id {
+        total-amount: (+ (get total-amount pool) amount),
+        participant-count: (+ (get participant-count pool) u1),
+        is-active: true,
+        participants: (unwrap! (as-max-len? (append (get participants pool) tx-sender) u10)
+          ERR-POOL-FULL
+        ),
+        pool-creator: (get pool-creator pool),
+      })
+
+      (map-set pool-participant-status {
+        pool-id: pool-id,
+        user: tx-sender,
+      }
+        true
+      )
+
+      (map-set user-balances tx-sender (- user-balance amount))
+
+      (ok true)
+    )
+  )
+)
+
+;; Cryptographic Mixing and Asset Distribution
+(define-public (distribute-pool-funds (pool-id uint))
+  (let (
+      (pool (unwrap! (map-get? mixer-pools pool-id) ERR-INVALID-POOL))
+      (participants (get participants pool))
+      (total-pool-amount (get total-amount pool))
+      (participant-count (get participant-count pool))
+    )
+    (asserts! (get is-active pool) ERR-POOL-NOT-READY)
+    (asserts! (is-eq participant-count (len participants)) ERR-POOL-NOT-READY)
+
+    (let (
+        (mixing-fee (/ (* total-pool-amount MIXING-FEE-PERCENTAGE) u100))
+        (distributable-amount (- total-pool-amount mixing-fee))
+        (per-participant (/ distributable-amount participant-count))
+      )
+      ;; Accumulate privacy enhancement fees
+      (var-set total-protocol-fees (+ (var-get total-protocol-fees) mixing-fee))
+
+      ;; Execute anonymous distribution
+      (try! (fold distribute-to-participant participants (ok u0)))
+
+      ;; Deactivate completed mixing pool
+      (map-set mixer-pools pool-id (merge pool { is-active: false }))
+
+      (ok true)
+    )
+  )
+)
+
+;; ADMINISTRATIVE FUNCTIONS
+
+;; Emergency Circuit Breaker
+(define-public (toggle-contract-pause)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (var-set is-contract-paused (not (var-get is-contract-paused)))
+    (ok (var-get is-contract-paused))
+  )
+)
+
+;; Protocol Fee Extraction (Owner Exclusive)
+(define-public (withdraw-protocol-fees)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (let ((fees (var-get total-protocol-fees)))
+      (try! (as-contract (stx-transfer? fees (as-contract tx-sender) CONTRACT-OWNER)))
+      (var-set total-protocol-fees u0)
+      (ok fees)
+    )
+  )
+)
